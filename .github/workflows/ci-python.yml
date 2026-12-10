@@ -89,7 +89,7 @@ jobs:
       - name: Audit the dependencies (pip-audit)
         run: |
           if [ -f uv.lock ]; then
-            uv export --locked --no-dev --no-hashes --format requirements-txt -o "$RUNNER_TEMP/requirements.txt"
+            uv export --locked --no-dev --no-hashes --no-emit-project --format requirements-txt -o "$RUNNER_TEMP/requirements.txt"
           else
             cp requirements.txt "$RUNNER_TEMP/requirements.txt"
           fi
