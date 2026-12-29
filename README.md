@@ -45,9 +45,9 @@ The button opens HACS before 2026.11 and Marketplace from 2026.11 onwards.
 
 ### Marketplace: Home Assistant 2026.11 or newer
 
-Home Assistant 2026.11 is currently in beta, with its stable release planned for
-November 4, 2026. These instructions follow the
-[official Marketplace documentation](https://contributors.home-assistant.io/marketplace/how-it-works/).
+For an existing installation, open **Settings → Updates** and restart Home
+Assistant after the update. If Last.fm requires Pro for history checks, see
+[Duplicate checks](#duplicate-checks) before changing any switches.
 
 1. Open **Settings → Marketplace** as an administrator. Marketplace comes with
    Home Assistant; no separate HACS installation is needed.
@@ -57,9 +57,6 @@ November 4, 2026. These instructions follow the
 4. Install the integration. On a clean first installation,
    continue into its setup flow without restarting. If Home Assistant already
    loaded this integration, follow the restart repair first.
-
-Updates appear under **Settings → Updates**. Updating an integration that is
-already loaded still requires a Home Assistant restart.
 
 ### HACS: Home Assistant 2026.10.4
 
@@ -109,12 +106,12 @@ and the distinction between automated tests and a live installation.
    [latest release](https://github.com/yo-han/home-assistant-sonos-scrobbler/releases/latest):
 
    ```sh
-   BASE=https://github.com/yo-han/home-assistant-sonos-scrobbler/releases/download/v0.8.2
-   curl -fLO "$BASE/personal_sonos_scrobbler-0.8.2.zip"
-   curl -fLO "$BASE/personal_sonos_scrobbler-0.8.2.zip.sha256"
+   BASE=https://github.com/yo-han/home-assistant-sonos-scrobbler/releases/download/v0.9.0
+   curl -fLO "$BASE/personal_sonos_scrobbler-0.9.0.zip"
+   curl -fLO "$BASE/personal_sonos_scrobbler-0.9.0.zip.sha256"
    ```
 
-3. Verify with `shasum -a 256 -c personal_sonos_scrobbler-0.8.2.zip.sha256`, which must
+3. Verify with `shasum -a 256 -c personal_sonos_scrobbler-0.9.0.zip.sha256`, which must
    print `OK`.
 4. Extract into the Home Assistant configuration directory so files are in
    `custom_components/personal_sonos_scrobbler/`, replacing the previous code.

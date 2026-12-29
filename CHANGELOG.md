@@ -2,6 +2,18 @@
 
 Versions follow the integration's `manifest.json`.
 
+## 0.9.0 (2026-12-29)
+
+- Add **Configure → Duplicate checks** for linked accounts. Existing Last.fm
+  API keys can scrobble without Pro when users choose local checks only.
+  Scrobbles from Spotify or another app can still cause duplicates.
+- Keep history checks as the default. Show `pro_required` on Last.fm error 33
+  and retry the history check once an hour for the queue as a whole.
+- Apply the chosen mode to eligible unsent plays in the current scrobbling
+  period. Keep their timestamps, deadlines and retry delays. Never resend
+  a play whose delivery is uncertain.
+- Preserve the linked account, selected speakers and both delivery switches.
+
 ## 0.8.2 (2026-11-01)
 
 - Document Marketplace installation on Home Assistant 2026.11 and migration from

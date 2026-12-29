@@ -9,8 +9,7 @@ instructions for users are in the [README](../README.md#installation).
 - The minimum supported Home Assistant remains **2026.10.4**. Its full pytest suite,
   types, lint and package checks remain the baseline gate.
 - Marketplace runtime checks use **2026.11.0b1**, the available beta on November 1,
-  2026. This is a test of that exact beta, not a claim about the future stable
-  release or subsequent betas.
+  2026. This is a test of that exact beta, not a claim about other releases.
 - The test runner pins both official Home Assistant container images by digest and
   verifies the SHA-256 of the HACS **2.0.5** distribution used in the migration fixture.
 
@@ -38,8 +37,8 @@ unrecorded tree. This avoids depending on a tag that does not exist yet. After
 publishing, verify the real public source archive:
 
 ```sh
-python3 tests/marketplace/run.py --published-release v0.8.2 \
-  --output /tmp/sonos-marketplace-published-0.8.2
+python3 tests/marketplace/run.py --published-release v0.9.0 \
+  --output /tmp/sonos-marketplace-published-0.9.0
 ```
 
 This mode downloads the public tag's actual source ZIP anonymously and installs it
