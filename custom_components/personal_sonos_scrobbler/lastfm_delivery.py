@@ -44,6 +44,7 @@ _RATE_LIMIT_CODE = 29
 _AUTH_CODES = frozenset({4, 9, 10, 13, 26})
 # A read carries only the API key, so only key-level codes say anything about the link.
 _HISTORY_KEY_CODES = frozenset({10, 26})
+_HISTORY_PRO_REQUIRED = 33
 _PERMANENT_CODES = frozenset({2, 3, 5, 6, 7})
 # The documented filter codes; another nonzero code is a shape this parser cannot read.
 _IGNORED_CODES = frozenset({1, 2, 3, 4, 5})
@@ -430,6 +431,8 @@ def _parse_history_page(
     code = None if payload is None else _to_int(payload.get("error"), minimum=0)
     if exchange.status == 429 or code == _RATE_LIMIT_CODE:
         return HistoryUnknown("rate_limited", rate_limited=True)
+    if code == _HISTORY_PRO_REQUIRED:
+        return HistoryUnknown("pro_required")
     if code in _HISTORY_KEY_CODES:
         return HistoryUnknown("auth_error", auth_required=True)
     if exchange.status != 200:

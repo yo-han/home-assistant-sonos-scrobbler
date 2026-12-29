@@ -247,10 +247,10 @@ async def test_a_busy_period_never_touches_parked_rows_or_spins(pilot: Pilot) ->
     polls = 0
     next_ready = outbox.async_next_ready
 
-    async def counted(*args: Any) -> Any:
+    async def counted(*args: Any, **kwargs: Any) -> Any:
         nonlocal polls
         polls += 1
-        return await next_ready(*args)
+        return await next_ready(*args, **kwargs)
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(outbox, "async_next_ready", counted)

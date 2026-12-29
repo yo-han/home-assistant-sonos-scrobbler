@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import Any
 
@@ -46,12 +46,17 @@ _PRIVATE_FILE_MODE = 0o600
 _GROUP_AND_OTHER_BITS = 0o077
 _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _REASON = re.compile(r"[a-z0-9_]{1,64}")
-_WRITABLE_META = frozenset(
-    {"rate_limited_until", "auth_required", "clock_high_water", "now_playing_epoch"}
-)
+_SHARED_STOPS = frozenset({"rate_limited_until", "auth_required"})
+_WRITABLE_META = _SHARED_STOPS | {"clock_high_water", "now_playing_epoch"}
 _ACTIVE = "('pending', 'held', 'in_flight', 'uncertain')"
 # Active rows nobody is working on; an attempt in flight belongs to its worker.
 _WAITING = "('pending', 'held', 'uncertain')"
+# Only history can resolve an uncertain write. Use the same filter to select
+# work and schedule the next wake, so an old uncertain row cannot spin the worker.
+_SCHEDULED = (
+    f"state IN {_WAITING} AND started_at >= :since "
+    "AND (:local_only = 0 OR state <> 'uncertain')"
+)
 _TERMINAL = "('sent', 'duplicate', 'ignored', 'rejected', 'expired', 'discarded')"
 _STRIPPED = "artist = '', title = '', album = NULL"
 _MARKER_IDS = "SELECT occurrence_id FROM checkpoints WHERE occurrence_id IS NOT NULL"
@@ -491,7 +496,9 @@ class OutboxStore:
         return EnqueueResult.ENQUEUED
 
     @_fixed_errors
-    def next_ready(self, now: datetime, since: int = 0) -> OutboxItem | None:
+    def next_ready(
+        self, now: datetime, since: int = 0, *, local_only: bool = False
+    ) -> OutboxItem | None:
         """Return the oldest waiting row of this period whose time has come.
 
         A row that started before since is parked: no read, no request, no wake.
@@ -500,32 +507,31 @@ class OutboxStore:
         with _transaction(self._path) as connection:
             row = connection.execute(
                 f"SELECT {_ITEM_COLUMNS} FROM plays "
-                f"WHERE state IN {_WAITING} AND not_before <= ? AND started_at >= ? "
+                f"WHERE {_SCHEDULED} AND not_before <= :now "
                 "ORDER BY started_at, id LIMIT 1",
-                (moment, since),
+                {"since": since, "local_only": local_only, "now": moment},
             ).fetchone()
         return None if row is None else _item(row)
 
     @_fixed_errors
-    def next_wake(self, since: int = 0) -> datetime | None:
+    def next_wake(self, since: int = 0, *, local_only: bool = False) -> datetime | None:
         """Return when the earliest waiting row of this period comes due."""
         with _transaction(self._path) as connection:
             row = connection.execute(
-                f"SELECT MIN(not_before) FROM plays WHERE state IN {_WAITING} "
-                "AND started_at >= ?",
-                (since,),
+                f"SELECT MIN(not_before) FROM plays WHERE {_SCHEDULED}",
+                {"since": since, "local_only": local_only},
             ).fetchone()
         return None if row[0] is None else _moment(row[0])
 
     @_fixed_errors
-    def next_wake_is_retry(self, since: int = 0) -> bool:
+    def next_wake_is_retry(self, since: int = 0, *, local_only: bool = False) -> bool:
         """Return whether the row that comes due first has made an attempt."""
         with _transaction(self._path) as connection:
             row = connection.execute(
-                f"SELECT attempts > 0 OR read_attempts > 0 FROM plays "
-                f"WHERE state IN {_WAITING} AND started_at >= ? "
+                "SELECT attempts > 0 OR read_attempts > 0 FROM plays "
+                f"WHERE {_SCHEDULED} "
                 "ORDER BY not_before, started_at, id LIMIT 1",
-                (since,),
+                {"since": since, "local_only": local_only},
             ).fetchone()
         return row is not None and bool(row[0])
 
@@ -579,14 +585,27 @@ class OutboxStore:
                 )
 
     @_fixed_errors
-    def retry_later(self, item_id: str, not_before: datetime, reason: str) -> None:
-        """Requeue an attempt the provider explicitly did not accept."""
-        self._transition(
-            item_id,
-            "('in_flight')",
-            "state = 'pending', not_before = ?, reason = ?",
-            (_seconds(not_before), _checked_reason(reason)),
-        )
+    def retry_later(
+        self,
+        item_id: str,
+        not_before: datetime,
+        reason: str,
+        shared_stop: tuple[str, int] | None = None,
+    ) -> None:
+        """Commit a rejected attempt and any stop for other requests together."""
+        with _transaction(self._path) as connection:
+            self._move(
+                connection,
+                item_id,
+                "('in_flight')",
+                "state = 'pending', not_before = ?, reason = ?",
+                (_seconds(not_before), _checked_reason(reason)),
+            )
+            if shared_stop is not None:
+                key, value = shared_stop
+                if key not in _SHARED_STOPS:
+                    raise OutboxError("unknown_meta_key")
+                self._write_meta(connection, key, str(value))
 
     @_fixed_errors
     def hold(self, item_id: str, not_before: datetime, reason: str) -> None:
@@ -873,9 +892,13 @@ class OutboxStore:
         if key not in _WRITABLE_META:
             raise OutboxError("unknown_meta_key")
         with _transaction(self._path) as connection:
-            connection.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value)
-            )
+            self._write_meta(connection, key, value)
+
+    @staticmethod
+    def _write_meta(connection: sqlite3.Connection, key: str, value: str) -> None:
+        connection.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value)
+        )
 
     @staticmethod
     def _record_alias(
@@ -1028,18 +1051,28 @@ class AsyncOutbox:
         )
 
     async def async_next_ready(
-        self, now: datetime, since: int = 0
+        self, now: datetime, since: int = 0, *, local_only: bool = False
     ) -> OutboxItem | None:
         """Mirror OutboxStore.next_ready."""
-        return await self._async_run(self._store.next_ready, now, since)
+        return await self._async_run(
+            partial(self._store.next_ready, now, since, local_only=local_only)
+        )
 
-    async def async_next_wake(self, since: int = 0) -> datetime | None:
+    async def async_next_wake(
+        self, since: int = 0, *, local_only: bool = False
+    ) -> datetime | None:
         """Mirror OutboxStore.next_wake."""
-        return await self._async_run(self._store.next_wake, since)
+        return await self._async_run(
+            partial(self._store.next_wake, since, local_only=local_only)
+        )
 
-    async def async_next_wake_is_retry(self, since: int = 0) -> bool:
+    async def async_next_wake_is_retry(
+        self, since: int = 0, *, local_only: bool = False
+    ) -> bool:
         """Mirror OutboxStore.next_wake_is_retry."""
-        return await self._async_run(self._store.next_wake_is_retry, since)
+        return await self._async_run(
+            partial(self._store.next_wake_is_retry, since, local_only=local_only)
+        )
 
     async def async_latest_active_start(self) -> int | None:
         """Mirror OutboxStore.latest_active_start."""
@@ -1060,10 +1093,16 @@ class AsyncOutbox:
         await self._async_run(self._store.finalize, item_id, state, reason)
 
     async def async_retry_later(
-        self, item_id: str, not_before: datetime, reason: str
+        self,
+        item_id: str,
+        not_before: datetime,
+        reason: str,
+        shared_stop: tuple[str, int] | None = None,
     ) -> None:
         """Mirror OutboxStore.retry_later."""
-        await self._async_run(self._store.retry_later, item_id, not_before, reason)
+        await self._async_run(
+            self._store.retry_later, item_id, not_before, reason, shared_stop
+        )
 
     async def async_hold(self, item_id: str, not_before: datetime, reason: str) -> None:
         """Mirror OutboxStore.hold."""

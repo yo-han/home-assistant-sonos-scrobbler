@@ -45,12 +45,13 @@
           "connect": "Connect a Last.fm account",
           "replace": "Replace the linked account",
           "disconnect": "Disconnect the linked account",
-          "clear_queue": "Clear the queued plays"
+          "clear_queue": "Clear the queued plays",
+          "duplicate_checks": "Duplicate checks"
         }
       },
       "credentials": {
         "title": "Your Last.fm API application",
-        "description": "Enter the values of your own API application. Your Last.fm password is never needed.",
+        "description": "Enter the values of your own API application. Your Last.fm password is never needed. Creating a new API key requires Last.fm Pro. An existing key works without Pro for Now Playing and scrobbling with local checks.",
         "data": {
           "api_key": "API key",
           "shared_secret": "Shared secret"
@@ -79,6 +80,13 @@
       "clear_queue": {
         "title": "Clear the queue",
         "description": "This deletes the plays that are waiting to be sent, together with their metadata, from the local queue. Copies in existing backups remain. Plays that were already sent stay on Last.fm."
+      },
+      "duplicate_checks": {
+        "title": "Duplicate checks",
+        "description": "By default, Home Assistant checks your Last.fm history before sending. This requires Last.fm Pro for the API key owner.\n\nWith local checks only, Home Assistant cannot detect scrobbles from Spotify or another app. You may get duplicates. This choice also applies to unexpired, unsent plays queued for this account in the current scrobbling period. Plays with an uncertain result will never be sent again.",
+        "data": {
+          "local_only": "Check for duplicates only in Home Assistant"
+        }
       }
     },
     "error": {
@@ -103,7 +111,8 @@
       "link_failed": "Last.fm did not complete the authorization. Nothing changed; start again.",
       "queue_cleared": "The queued plays are deleted.",
       "stale_delivery_flow": "Scrobbling or the account changed in the meantime. Nothing changed by this attempt; start again.",
-      "storage_error": "The local storage failed, so this change is not confirmed. A link or disconnect was already applied in Home Assistant, and the queue may not have been cleared. Check the delivery status sensor."
+      "storage_error": "Local storage failed. This change is not confirmed. If you linked an account or requested a disconnect, Home Assistant already applied that change. Check the delivery status and queue before trying again.",
+      "duplicate_checks_saved": "Duplicate check settings saved."
     }
   },
   "entity": {
@@ -128,7 +137,8 @@
           "retrying": "Retrying",
           "auth_required": "Reauthorization required",
           "storage_error": "Storage error",
-          "uncertain": "Uncertain"
+          "uncertain": "Uncertain",
+          "pro_required": "Last.fm Pro required for history checks"
         }
       },
       "current_track": {

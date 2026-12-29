@@ -137,6 +137,26 @@ async def test_canaries_absent_for_a_malformed_history(
     _assert_clean(await _outputs(pilot, caplog))
 
 
+async def test_pro_required_diagnostics_expose_only_the_fixed_code(
+    pilot: Pilot, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    await pilot.linked()
+    await pilot.accept_now()
+    pilot.server.queue(
+        RECENT, json_reply({"error": 33, "message": "canary-provider"}, 403)
+    )
+    await pilot.past_grace()
+    await pilot.reach(
+        lambda: pilot.service.status.error_code == "pro_required", tick=1, within=30
+    )
+
+    outputs = await _outputs(pilot, caplog)
+    assert "pro_required" in outputs["diagnostics"]
+    assert "pro_required" in outputs["delivery_sensor"]
+    _assert_clean(outputs)
+
+
 async def test_canaries_absent_for_an_outbox_error(
     pilot: Pilot,
     caplog: pytest.LogCaptureFixture,

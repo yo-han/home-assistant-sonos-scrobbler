@@ -124,3 +124,10 @@ def test_readme_states_what_the_sensor_shows_and_where_it_ends_up() -> None:
 def test_readme_names_the_current_package(release_version: str) -> None:
     assert f"personal_sonos_scrobbler-{release_version}.zip" in README
     assert "0.1.0.zip" not in README
+
+
+def test_readme_explains_scrobbling_without_pro() -> None:
+    assert "Configure → Duplicate checks" in NORMALIZED
+    assert "Last.fm Pro" in NORMALIZED
+    assert "pro_required" in NORMALIZED
+    assert "free API application" not in NORMALIZED

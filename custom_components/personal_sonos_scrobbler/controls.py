@@ -34,6 +34,7 @@ from .const import (
     CONF_HISTORICAL_DELIVERY,
     CONF_LASTFM,
     CONF_LASTFM_LINK_REVISION,
+    CONF_LOCAL_ONLY,
     CONF_NOW_PLAYING,
     CONF_NOW_PLAYING_EPOCH,
     CONF_SCROBBLING,
@@ -131,6 +132,7 @@ class FeatureControl:
         prepare_ledger: Callable[[], Awaitable[None]],
         settle: Callable[[], Awaitable[None]],
         latest_queued_start: Callable[[], Awaitable[int | None]],
+        drain_plays: Callable[[], Awaitable[None]],
         is_open: Callable[[], bool],
     ) -> None:
         """Take the ledger steps of the delivery service, which owns the file."""
@@ -139,10 +141,17 @@ class FeatureControl:
         self._prepare_ledger = prepare_ledger
         self._settle = settle
         self._latest_queued_start = latest_queued_start
+        self._drain_plays = drain_plays
         self._is_open = is_open
         self._enabling = {feature: asyncio.Lock() for feature in Feature}
         # Not the lock's own state: it reads as free before its next waiter woke.
         self._requests = dict.fromkeys(Feature, 0)
+        self._mode_change_pending = False
+
+    @property
+    def mode_change_pending(self) -> bool:
+        """Delay dispatch and other forms while the policy change is pending."""
+        return self._mode_change_pending
 
     def is_on(self, feature: Feature) -> bool:
         """Return the confirmed setting."""
@@ -204,6 +213,55 @@ class FeatureControl:
             # Off stands in the entry; only surviving a crash is not proven.
             _LOGGER.warning("Switching off is not in the ledger: %s", error.code)
 
+    async def async_set_local_only(
+        self, enabled: bool, *, form_open: Callable[[], bool] = lambda: True
+    ) -> None:
+        """Replace only the scrobbling worker, keeping the current period intact."""
+        feature = Feature.SCROBBLING
+        data = self._entry.data
+        epoch = feature_epoch(data, feature)
+        revision = data.get(CONF_LASTFM_LINK_REVISION, 0)
+        self._require_unchanged(feature, epoch, revision)
+        if self._mode_change_pending:
+            raise _failure("changed_meanwhile")
+        previous = data.get(CONF_LOCAL_ONLY) is True
+        if enabled is previous:
+            return
+
+        # A qualified play still waiting for its enqueue would lose its fence.
+        # Drain it before committing a new policy for this same period.
+        await self._drain_plays()
+        self._require_unchanged(feature, epoch, revision)
+        if self._requests[feature] or not form_open():
+            raise _failure("changed_meanwhile")
+        # Home Assistant may save the entry at any time. Keep the confirmed
+        # policy in place and pause dispatch until the new epoch is durable.
+        epoch += 1
+        self._mode_change_pending = True
+        try:
+            self._write({**self._entry.data, CONF_DELIVERY_EPOCH: epoch})
+            await self._settle()
+            # A play can qualify while the new epoch is being saved.
+            await self._drain_plays()
+            self._require_unchanged(feature, epoch, revision)
+            if not form_open():
+                raise _failure("changed_meanwhile")
+            self._hass.config_entries.async_update_entry(
+                self._entry, data={**self._entry.data, CONF_LOCAL_ONLY: enabled}
+            )
+        except OutboxError:
+            self._require_unchanged(feature, epoch, revision)
+            # If storage failed, require history on the next load.
+            if previous:
+                self._hass.config_entries.async_update_entry(
+                    self._entry, data={**self._entry.data, CONF_LOCAL_ONLY: False}
+                )
+            raise _failure("storage_error") from None
+        finally:
+            # Cancellation also releases the worker under the confirmed policy.
+            self._mode_change_pending = False
+            self._notify_change()
+
     async def async_change_selection(
         self, registry_ids: list[str], rebind: Callable[[list[str]], None]
     ) -> None:
@@ -260,6 +318,10 @@ class FeatureControl:
     @callback
     def _write(self, data: Mapping[str, Any]) -> None:
         self._hass.config_entries.async_update_entry(self._entry, data=data)
+        self._notify_change()
+
+    @callback
+    def _notify_change(self) -> None:
         async_dispatcher_send(
             self._hass, SIGNAL_LASTFM_LINK_CHANGED.format(self._entry.entry_id)
         )

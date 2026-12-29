@@ -1149,3 +1149,16 @@ def test_results_are_immutable_values() -> None:
     }
     with pytest.raises(AttributeError):
         result.reason = "x"  # type: ignore[misc]
+
+
+@pytest.mark.parametrize("code", [33, "33"])
+async def test_pro_required_is_distinct_from_a_bad_key_or_private_profile(
+    client: LastFmDeliveryClient,
+    lastfm_server: LastFmServer,
+    caplog: pytest.LogCaptureFixture,
+    code: int | str,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    lastfm_server.queue(RECENT, json_reply({"error": code, "message": CANARY}, 403))
+    assert await client.async_history(*WIDE) == HistoryUnknown("pro_required")
+    assert CANARY not in caplog.text

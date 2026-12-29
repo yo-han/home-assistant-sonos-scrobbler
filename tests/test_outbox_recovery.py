@@ -272,6 +272,26 @@ def test_recovered_row_reaches_reads_but_no_claim(
     assert caught.value.code == "illegal_transition"
 
 
+async def test_local_queue_sleeps_until_history_can_reconcile_a_recovered_write(
+    store: OutboxStore, path: Path, hass: HomeAssistant
+) -> None:
+    add(store)
+    assert store.claim_in_flight("occ", DeliveryState.PENDING, EPOCH)
+    outbox = AsyncOutbox(OutboxStore.open(path), hass.async_add_executor_job)
+    assert await outbox.async_recover_in_flight() == 1
+
+    assert await outbox.async_next_ready(at(300), local_only=True) is None
+    assert await outbox.async_next_wake(local_only=True) is None
+    assert not await outbox.async_next_wake_is_retry(local_only=True)
+    assert (await outbox.async_status(at(300))).uncertain_count == 1
+
+    assert await outbox.async_next_wake() == at(300)
+    assert await outbox.async_next_wake_is_retry()
+    item = await outbox.async_next_ready(at(300))
+    assert item is not None and item.state is DeliveryState.UNCERTAIN
+    await outbox.async_close()
+
+
 def test_remote_accept_then_failed_result_commit_cannot_resend(
     store: OutboxStore, path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

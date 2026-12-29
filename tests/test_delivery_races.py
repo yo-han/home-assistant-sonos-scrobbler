@@ -56,7 +56,7 @@ from tests.delivery_harness import (
     page,
     row,
 )
-from tests.helpers import link_account
+from tests.helpers import choose, link_account, start_options
 from tests.lastfm_server import Reply, session_reply
 from tests.outbox_support import (
     KEY_B,
@@ -1109,3 +1109,124 @@ async def test_no_sender_can_start_during_a_full_reap(
             await pilot.unload()
 
     assert reaped == [trigger]
+
+
+@pytest.mark.parametrize("initial", [False, True])
+async def test_failed_duplicate_check_change_keeps_history_protection(
+    pilot: Pilot, monkeypatch: pytest.MonkeyPatch, initial: bool
+) -> None:
+    await pilot.linked()
+    if initial:
+        await pilot.service.controls.async_set_local_only(True)
+    await pilot.accept_now()
+
+    with monkeypatch.context() as patch:
+        fail_on(patch, EPOCH_UPDATE, message="canary-sqlite-text")
+        with pytest.raises(HomeAssistantError) as fault:
+            await pilot.service.controls.async_set_local_only(not initial)
+        assert fault.value.translation_key == "storage_error"
+
+    assert pilot.service.status.status is DeliveryStatus.STORAGE_ERROR
+    assert not pilot.entry.data.get("local_only")
+    pilot.server.queue(RECENT, history(row()))
+    await pilot.restart()
+    await pilot.past_grace()
+    await pilot.reach(lambda: pilot.state() == "duplicate", tick=1, within=30)
+    assert (pilot.reads(), pilot.posts()) == (1, 0)
+
+
+async def assert_delivery_policy(pilot: Pilot, *, local_only: bool) -> None:
+    """A known history match distinguishes the two policies on the wire."""
+    pilot.server.queue(RECENT, history(row()))
+    pilot.server.queue(SCROBBLE, accepted())
+    await pilot.past_grace()
+    expected = "sent" if local_only else "duplicate"
+    await pilot.reach(lambda: pilot.state() == expected, tick=1, within=30)
+    assert (pilot.reads(), pilot.posts()) == ((0, 1) if local_only else (1, 0))
+
+
+@pytest.mark.parametrize("initial", [False, True])
+@pytest.mark.parametrize("interrupt", ["off", "abort"])
+async def test_interrupted_mode_change_keeps_the_confirmed_choice(
+    pilot: Pilot, monkeypatch: pytest.MonkeyPatch, interrupt: str, initial: bool
+) -> None:
+    await pilot.linked()
+    if initial:
+        await pilot.service.controls.async_set_local_only(True)
+    menu = await start_options(pilot.hass, pilot.entry)
+    form = await choose(pilot.hass, menu, "duplicate_checks")
+    with held_commit(monkeypatch, EPOCH_UPDATE) as hold:
+        saving = pilot.hass.async_create_task(
+            pilot.hass.config_entries.options.async_configure(
+                form["flow_id"], {"local_only": not initial}
+            )
+        )
+        await pilot.reach(hold.reached.is_set)
+        snapshot = dict(pilot.entry.data)
+        stopping = None
+        if interrupt == "off":
+            stopping = pilot.hass.async_create_task(
+                pilot.press(Feature.SCROBBLING, "turn_off")
+            )
+            await pilot.reach(lambda: not pilot.is_on(Feature.SCROBBLING))
+        else:
+            pilot.hass.config_entries.options.async_abort(form["flow_id"])
+        hold.release.set()
+        result = await saving
+        if stopping is not None:
+            await stopping
+
+    assert result["reason"] == "stale_delivery_flow"
+    assert pilot.entry.data.get("local_only", False) is initial
+    # Home Assistant can also persist a config snapshot during the SQLite commit.
+    assert snapshot.get("local_only", False) is initial
+    await pilot.restart()
+    if interrupt == "off":
+        await pilot.press(Feature.SCROBBLING, "turn_on")
+    await pilot.accept_now()
+    await assert_delivery_policy(pilot, local_only=initial)
+
+
+@pytest.mark.parametrize("initial", [False, True])
+async def test_mode_change_excludes_another_form_until_the_commit(
+    pilot: Pilot, monkeypatch: pytest.MonkeyPatch, initial: bool
+) -> None:
+    await pilot.linked()
+    if initial:
+        await pilot.service.controls.async_set_local_only(True)
+    with held_commit(monkeypatch, EPOCH_UPDATE) as hold:
+        saving = pilot.hass.async_create_task(
+            pilot.service.controls.async_set_local_only(not initial)
+        )
+        await pilot.reach(hold.reached.is_set)
+        menu = await start_options(pilot.hass, pilot.entry)
+        other = await choose(pilot.hass, menu, "duplicate_checks")
+        pilot.accept(qualified())
+        hold.release.set()
+        await saving
+
+    assert other.get("reason") == "stale_delivery_flow"
+    assert pilot.entry.data["local_only"] is not initial
+    await assert_delivery_policy(pilot, local_only=not initial)
+
+
+@pytest.mark.parametrize("initial", [False, True])
+async def test_cancelled_mode_change_resumes_the_confirmed_policy(
+    pilot: Pilot, monkeypatch: pytest.MonkeyPatch, initial: bool
+) -> None:
+    await pilot.linked()
+    if initial:
+        await pilot.service.controls.async_set_local_only(True)
+    await pilot.accept_now()
+    with held_commit(monkeypatch, EPOCH_UPDATE) as hold:
+        saving = pilot.hass.async_create_task(
+            pilot.service.controls.async_set_local_only(not initial)
+        )
+        await pilot.reach(hold.reached.is_set)
+        saving.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await saving
+        hold.release.set()
+
+    assert pilot.entry.data.get("local_only", False) is initial
+    await assert_delivery_policy(pilot, local_only=initial)

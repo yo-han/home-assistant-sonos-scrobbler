@@ -24,7 +24,7 @@ from custom_components.personal_sonos_scrobbler.delivery import (
 )
 from custom_components.personal_sonos_scrobbler.outbox import MAX_ACTIVE_PLAYS
 from custom_components.personal_sonos_scrobbler.playback import MarkerDelta
-from tests.delivery_harness import RECENT, SCROBBLE, Pilot, accepted, history
+from tests.delivery_harness import RECENT, SCROBBLE, STARTED, Pilot, accepted, history
 from tests.helpers import Advance, link_account, playing
 from tests.lastfm_server import ACCOUNT_NAME, Reply, json_reply
 from tests.outbox_support import KEY_B, T0, fill_plays, write
@@ -471,3 +471,27 @@ async def test_clock_regression_is_an_error_code(
         assert stored_high_water > int((T0 + timedelta(seconds=60)).timestamp())
     finally:
         release.set()
+
+
+async def test_pro_required_is_visible_across_queue_wakeups(pilot: Pilot) -> None:
+    await pilot.linked()
+    await pilot.accept_now()
+    pilot.server.queue(RECENT, json_reply({"error": 33}, status=403))
+    await pilot.past_grace()
+    await pilot.reach(
+        lambda: delivery_state(pilot).state == "pro_required", tick=1, within=30
+    )
+    await pilot.accept_now("next", start=1000, key=KEY_B)
+    await pilot.past_grace(1200)
+    state = delivery_state(pilot)
+    assert state.state == "pro_required"
+    assert state.attributes["error_code"] == "pro_required"
+    assert (pilot.reads(), pilot.posts()) == (1, 0)
+
+    pilot.server.queue(SCROBBLE, accepted(), accepted(STARTED + 1000))
+    await pilot.service.controls.async_set_local_only(True)
+    await pilot.reach(
+        lambda: delivery_state(pilot).attributes["sent_total"] == 2, tick=1, within=30
+    )
+    assert delivery_state(pilot).attributes["error_code"] is None
+    assert (pilot.reads(), pilot.posts()) == (1, 2)

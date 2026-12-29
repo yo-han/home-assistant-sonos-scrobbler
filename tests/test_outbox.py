@@ -705,6 +705,22 @@ def test_retry_later_returns_the_claim_to_pending_for_a_new_preflight(
     assert attempts_of(path) == (2, 0)
 
 
+@pytest.mark.parametrize("key", ["epoch", "clock_high_water", "now_playing_epoch"])
+def test_a_shared_stop_cannot_change_worker_epochs_or_the_clock(
+    store: OutboxStore, path: Path, key: str
+) -> None:
+    add(store)
+    assert store.claim_in_flight("occ", DeliveryState.PENDING, EPOCH)
+    before = store.meta_get(key)
+
+    with pytest.raises(OutboxError) as caught:
+        store.retry_later("occ", at(900), "auth_error", (key, 99))
+
+    assert caught.value.code == "unknown_meta_key"
+    assert store.meta_get(key) == before
+    assert state_of(path) == "in_flight"
+
+
 def test_hold_refuses_an_attempt_in_flight(store: OutboxStore, path: Path) -> None:
     add(store)
     store.claim_in_flight("occ", DeliveryState.PENDING, EPOCH)
@@ -935,6 +951,32 @@ def test_next_wake_is_the_earliest_waiting_row(store: OutboxStore) -> None:
     store.finalize("sooner", DeliveryState.SENT, "accepted")
 
     assert store.next_wake() == at(900)
+
+
+def test_local_queue_skips_uncertain_and_parked_but_keeps_retry_times(
+    store: OutboxStore,
+) -> None:
+    since = int(at(0).timestamp())
+    add(store, "parked", start=-1, key=KEY_B, now=100, ready=200)
+    store.hold("parked", at(250), "http_status")
+    uncertain(store, "lost", start=0)
+    add(store, "fresh", start=200, ready=800)
+    add(store, "held", start=400, now=500, ready=700)
+    store.hold("held", at(900), "http_status")
+
+    assert store.next_ready(at(799), since, local_only=True) is None
+    assert store.next_wake(since, local_only=True) == at(800)
+    assert not store.next_wake_is_retry(since, local_only=True)
+    fresh = store.next_ready(at(800), since, local_only=True)
+    assert fresh is not None and fresh.id == "fresh"
+    store.finalize("fresh", DeliveryState.SENT, "accepted")
+
+    assert store.next_wake(since, local_only=True) == at(900)
+    assert store.next_wake_is_retry(since, local_only=True)
+    held = store.next_ready(at(900), since, local_only=True)
+    assert held is not None and held.id == "held"
+    assert held.started_at == int(at(400).timestamp())
+    assert held.deadline == at(500 + ACTIVE_RETENTION_SECONDS)
 
 
 def test_status_counts_without_metadata(store: OutboxStore, path: Path) -> None:

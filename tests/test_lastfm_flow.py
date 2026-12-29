@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from freezegun.api import FrozenDateTimeFactory
+from homeassistant.config_entries import ConfigFlowResult
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType, InvalidData
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -22,6 +23,7 @@ from custom_components.personal_sonos_scrobbler.lastfm_flow import (
     LINK_TTL_SECONDS,
     LinkAbort,
 )
+from tests.delivery_harness import Pilot
 from tests.helpers import (
     CREDENTIALS,
     Advance,
@@ -338,7 +340,7 @@ async def test_replace_shows_no_stored_value(
     menu = await start_options(hass, loaded_pilot)
     result = await choose(hass, menu, "replace")
 
-    assert menu["menu_options"] == ["replace", "disconnect"]
+    assert menu["menu_options"] == ["replace", "disconnect", "duplicate_checks"]
     schema = result["data_schema"]
     assert schema is not None
     assert all(
@@ -348,6 +350,79 @@ async def test_replace_shows_no_stored_value(
     )
     assert API_KEY not in str(result)
     assert SHARED_SECRET not in str(result)
+
+
+async def duplicate_checks(pilot: Pilot) -> ConfigFlowResult:
+    menu = await start_options(pilot.hass, pilot.entry)
+    result = await choose(pilot.hass, menu, "duplicate_checks")
+    assert result["type"] is FlowResultType.FORM
+    return result
+
+
+async def test_duplicate_checks_require_explicit_consent(pilot: Pilot) -> None:
+    await pilot.linked()
+    before = dict(pilot.entry.data)
+    requests = len(pilot.server.requests)
+    form = await duplicate_checks(pilot)
+    assert form["data_schema"]({}) == {"local_only": False}
+
+    with pytest.raises(InvalidData):
+        await pilot.hass.config_entries.options.async_configure(
+            form["flow_id"], {"local_only": "false"}
+        )
+    pilot.hass.config_entries.options.async_abort(form["flow_id"])
+
+    assert pilot.entry.data == before
+    assert len(pilot.server.requests) == requests
+
+
+@pytest.mark.parametrize("change", ["replace", "disconnect"])
+async def test_duplicate_checks_belong_to_one_link(pilot: Pilot, change: str) -> None:
+    await pilot.setup()
+    await link_account(pilot.hass, pilot.entry)
+    options = pilot.hass.config_entries.options
+    form = await duplicate_checks(pilot)
+    saved = await options.async_configure(form["flow_id"], {"local_only": True})
+    assert saved["reason"] == "duplicate_checks_saved"
+    assert pilot.entry.data["local_only"] is True
+    assert not pilot.entry.data["scrobbling_enabled"]
+    assert not pilot.entry.data["now_playing_enabled"]
+
+    await pilot.restart()
+    old = await duplicate_checks(pilot)
+    assert old["data_schema"]({}) == {"local_only": True}
+    if change == "replace":
+        await link_account(pilot.hass, pilot.entry, "replace")
+    else:
+        await pilot.option("disconnect")
+    assert not pilot.entry.data.get("local_only")
+    stale = await options.async_configure(old["flow_id"], {"local_only": True})
+    assert stale["reason"] == "stale_link_flow"
+    assert not pilot.entry.data.get("local_only")
+
+
+async def test_stale_form_cannot_reverse_a_newer_choice(pilot: Pilot) -> None:
+    await pilot.linked()
+    old = await duplicate_checks(pilot)
+    current = await duplicate_checks(pilot)
+    configure = pilot.hass.config_entries.options.async_configure
+    await configure(current["flow_id"], {"local_only": True})
+    stale = await configure(old["flow_id"], {"local_only": False})
+
+    assert stale["reason"] == "stale_delivery_flow"
+    assert pilot.entry.data["local_only"] is True
+
+
+async def test_unloaded_entry_cannot_save_duplicate_checks(pilot: Pilot) -> None:
+    await pilot.linked()
+    form = await duplicate_checks(pilot)
+    await pilot.unload()
+    result = await pilot.hass.config_entries.options.async_configure(
+        form["flow_id"], {"local_only": True}
+    )
+
+    assert result["reason"] == "storage_error"
+    assert not pilot.entry.data.get("local_only")
 
 
 async def test_disconnect_removes_every_credential_and_keeps_the_revision(
@@ -447,6 +522,7 @@ def test_every_error_and_abort_reason_is_translated(name: str) -> None:
         "authorize",
         "confirm",
         "disconnect",
+        "duplicate_checks",
         "clear_queue",
     }
 
@@ -462,3 +538,18 @@ def test_translations_render_provider_text_inertly(name: str) -> None:
 
 def test_english_strings_match_the_source_file() -> None:
     assert SOURCES["strings"].read_text() == SOURCES["en"].read_text()
+
+
+@pytest.mark.parametrize("name", ["en", "nl"])
+def test_duplicate_checks_explain_the_tradeoff_and_queue(name: str) -> None:
+    strings = json.loads(SOURCES[name].read_text())
+    steps = strings["options"]["step"]
+    assert steps["init"]["menu_options"]["duplicate_checks"]
+    assert steps["duplicate_checks"]["data"]["local_only"]
+    description = steps["duplicate_checks"]["description"]
+    assert "Spotify" in description and "Pro" in description
+    assert ("queued" if name == "en" else "wachtrij") in description
+    assert "Pro" in steps["credentials"]["description"]
+    assert (
+        "Pro" in strings["entity"]["sensor"]["delivery_status"]["state"]["pro_required"]
+    )

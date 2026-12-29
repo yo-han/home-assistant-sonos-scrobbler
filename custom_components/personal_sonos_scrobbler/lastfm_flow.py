@@ -1,4 +1,4 @@
-"""Options flow that links one Last.fm account; it never sends listening data.
+"""Manage the Last.fm link, duplicate checks and the delivery queue.
 
 Pending values live only on the flow instance and are dropped at a local deadline,
 even if the user walks away, because Home Assistant keeps abandoned flows. Every
@@ -17,6 +17,7 @@ import probatio
 from homeassistant.config_entries import ConfigEntry, ConfigFlowResult, OptionsFlow
 from homeassistant.const import CONF_API_KEY
 from homeassistant.core import CALLBACK_TYPE, HassJob, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -27,6 +28,7 @@ from .const import (
     CONF_DELIVERY_EPOCH,
     CONF_LASTFM,
     CONF_LASTFM_LINK_REVISION,
+    CONF_LOCAL_ONLY,
     CONF_OUTBOX_CREATED,
     CONF_SESSION_KEY,
     CONF_SHARED_SECRET,
@@ -76,6 +78,7 @@ class LinkAbort(StrEnum):
     STALE_LINK_FLOW = "stale_link_flow"
     ENTRY_REMOVED = "entry_removed"
     LINK_FAILED = "link_failed"
+    DUPLICATE_CHECKS_SAVED = "duplicate_checks_saved"
     QUEUE_CLEARED = "queue_cleared"
     STALE_DELIVERY_FLOW = "stale_delivery_flow"
     STORAGE_ERROR = "storage_error"
@@ -107,9 +110,9 @@ def _delivery_epoch(entry: ConfigEntry) -> int:
 
 
 class LastFmOptionsFlow(OptionsFlow):
-    """Link an account and clear the queue; only a submit reaches the network.
+    """Manage the account and queue without turning on either switch.
 
-    The switches own what is sent. A clear is fenced by the persisted delivery epoch:
+    A queue clear or duplicate check change uses the persisted delivery epoch:
     a flow only commits if the epoch it saw when it opened is still the live one.
     """
 
@@ -139,7 +142,7 @@ class LastFmOptionsFlow(OptionsFlow):
         self._epoch = _delivery_epoch(entry)
         options = ["connect"]
         if CONF_LASTFM in entry.data:
-            options = ["replace", "disconnect"]
+            options = ["replace", "disconnect", "duplicate_checks"]
         if entry.data.get(CONF_OUTBOX_CREATED):
             options.append("clear_queue")
         return self.async_show_menu(step_id="init", menu_options=options)
@@ -267,6 +270,39 @@ class LastFmOptionsFlow(OptionsFlow):
         result = self._async_commit(None, LinkAbort.DISCONNECTED)
         return await self._async_once_durable(result, LinkAbort.DISCONNECTED)
 
+    async def async_step_duplicate_checks(
+        self, user_input: Mapping[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Only explicit consent on the current link can skip history checks."""
+        if (stale := self._delivery_stale_abort()) is not None:
+            return stale
+        service = delivery_service(self.hass, self.handler)
+        if service is None:
+            return self.async_abort(reason=LinkAbort.STORAGE_ERROR)
+        if service.controls.mode_change_pending:
+            return self.async_abort(reason=LinkAbort.STALE_DELIVERY_FLOW)
+        if user_input is None:
+            entry = self.hass.config_entries.async_get_known_entry(self.handler)
+            current = entry.data.get(CONF_LOCAL_ONLY) is True
+            # BooleanSelector coerces even the string "false" to True.
+            return self.async_show_form(
+                step_id="duplicate_checks",
+                data_schema=probatio.Schema(
+                    {probatio.Required(CONF_LOCAL_ONLY, default=current): bool}
+                ),
+            )
+        try:
+            await service.controls.async_set_local_only(
+                user_input[CONF_LOCAL_ONLY], form_open=lambda: not self._closed
+            )
+        except HomeAssistantError as error:
+            if error.translation_key == "changed_meanwhile":
+                return self.async_abort(reason=LinkAbort.STALE_DELIVERY_FLOW)
+            if error.translation_key == "storage_error":
+                return self.async_abort(reason=LinkAbort.STORAGE_ERROR)
+            raise
+        return self.async_abort(reason=LinkAbort.DUPLICATE_CHECKS_SAVED)
+
     async def async_step_clear_queue(
         self, user_input: Mapping[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -354,7 +390,9 @@ class LastFmOptionsFlow(OptionsFlow):
         if (stale := self._stale_abort()) is not None:
             return stale
         entry = self.hass.config_entries.async_get_known_entry(self.handler)
-        data = {key: value for key, value in entry.data.items() if key != CONF_LASTFM}
+        data = dict(entry.data)
+        data.pop(CONF_LASTFM, None)
+        data.pop(CONF_LOCAL_ONLY, None)
         if link is not None:
             data[CONF_LASTFM] = dict(link)
         data[CONF_LASTFM_LINK_REVISION] = _link_revision(entry) + 1

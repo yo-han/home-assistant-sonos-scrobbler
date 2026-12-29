@@ -362,7 +362,7 @@ async def _switch(
         await service.controls.async_turn_off(feature)
 
 
-async def test_the_menu_offers_the_account_and_no_delivery_control(
+async def test_only_a_linked_account_offers_duplicate_checks(
     hass: HomeAssistant, loaded_pilot: MockConfigEntry
 ) -> None:
     menu = await start_options(hass, loaded_pilot)
@@ -370,7 +370,7 @@ async def test_the_menu_offers_the_account_and_no_delivery_control(
 
     link_pilot(hass, loaded_pilot)
     menu = await start_options(hass, loaded_pilot)
-    assert menu["menu_options"] == ["replace", "disconnect"]
+    assert menu["menu_options"] == ["replace", "disconnect", "duplicate_checks"]
 
 
 async def test_an_enable_records_when_the_scrobbling_period_began(
