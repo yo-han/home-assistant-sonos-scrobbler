@@ -279,7 +279,7 @@ class LastFmOptionsFlow(OptionsFlow):
         service = delivery_service(self.hass, self.handler)
         if service is None:
             return self.async_abort(reason=LinkAbort.STORAGE_ERROR)
-        if service.controls.local_opt_in_pending:
+        if service.controls.mode_change_pending:
             return self.async_abort(reason=LinkAbort.STALE_DELIVERY_FLOW)
         if user_input is None:
             entry = self.hass.config_entries.async_get_known_entry(self.handler)

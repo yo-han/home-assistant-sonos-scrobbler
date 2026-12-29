@@ -1381,7 +1381,7 @@ class DeliveryService:
             fence is None
             or outbox is None
             or self._worker is not None
-            or self.controls.local_opt_in_pending
+            or self.controls.mode_change_pending
         ):
             self._async_publish()
             return

@@ -1135,17 +1135,30 @@ async def test_failed_duplicate_check_change_keeps_history_protection(
     assert (pilot.reads(), pilot.posts()) == (1, 0)
 
 
+async def assert_delivery_policy(pilot: Pilot, *, local_only: bool) -> None:
+    """A known history match distinguishes the two policies on the wire."""
+    pilot.server.queue(RECENT, history(row()))
+    pilot.server.queue(SCROBBLE, accepted())
+    await pilot.past_grace()
+    expected = "sent" if local_only else "duplicate"
+    await pilot.reach(lambda: pilot.state() == expected, tick=1, within=30)
+    assert (pilot.reads(), pilot.posts()) == ((0, 1) if local_only else (1, 0))
+
+
+@pytest.mark.parametrize("initial", [False, True])
 @pytest.mark.parametrize("interrupt", ["off", "abort"])
-async def test_interrupted_local_opt_in_cannot_leave_late_consent(
-    pilot: Pilot, monkeypatch: pytest.MonkeyPatch, interrupt: str
+async def test_interrupted_mode_change_keeps_the_confirmed_choice(
+    pilot: Pilot, monkeypatch: pytest.MonkeyPatch, interrupt: str, initial: bool
 ) -> None:
     await pilot.linked()
+    if initial:
+        await pilot.service.controls.async_set_local_only(True)
     menu = await start_options(pilot.hass, pilot.entry)
     form = await choose(pilot.hass, menu, "duplicate_checks")
     with held_commit(monkeypatch, EPOCH_UPDATE) as hold:
         saving = pilot.hass.async_create_task(
             pilot.hass.config_entries.options.async_configure(
-                form["flow_id"], {"local_only": True}
+                form["flow_id"], {"local_only": not initial}
             )
         )
         await pilot.reach(hold.reached.is_set)
@@ -1164,26 +1177,26 @@ async def test_interrupted_local_opt_in_cannot_leave_late_consent(
             await stopping
 
     assert result["reason"] == "stale_delivery_flow"
-    assert not pilot.entry.data.get("local_only")
+    assert pilot.entry.data.get("local_only", False) is initial
     # Home Assistant can also persist a config snapshot during the SQLite commit.
-    assert not snapshot.get("local_only")
+    assert snapshot.get("local_only", False) is initial
     await pilot.restart()
     if interrupt == "off":
         await pilot.press(Feature.SCROBBLING, "turn_on")
     await pilot.accept_now()
-    pilot.server.queue(RECENT, history(row()))
-    await pilot.past_grace()
-    await pilot.reach(lambda: pilot.state() == "duplicate", tick=1, within=30)
-    assert (pilot.reads(), pilot.posts()) == (1, 0)
+    await assert_delivery_policy(pilot, local_only=initial)
 
 
-async def test_local_opt_in_excludes_another_form_until_the_commit(
-    pilot: Pilot, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("initial", [False, True])
+async def test_mode_change_excludes_another_form_until_the_commit(
+    pilot: Pilot, monkeypatch: pytest.MonkeyPatch, initial: bool
 ) -> None:
     await pilot.linked()
+    if initial:
+        await pilot.service.controls.async_set_local_only(True)
     with held_commit(monkeypatch, EPOCH_UPDATE) as hold:
         saving = pilot.hass.async_create_task(
-            pilot.service.controls.async_set_local_only(True)
+            pilot.service.controls.async_set_local_only(not initial)
         )
         await pilot.reach(hold.reached.is_set)
         menu = await start_options(pilot.hass, pilot.entry)
@@ -1193,21 +1206,21 @@ async def test_local_opt_in_excludes_another_form_until_the_commit(
         await saving
 
     assert other.get("reason") == "stale_delivery_flow"
-    assert pilot.entry.data["local_only"] is True
-    pilot.server.queue(SCROBBLE, accepted())
-    await pilot.past_grace()
-    await pilot.reach(lambda: pilot.state() == "sent", tick=1, within=30)
-    assert (pilot.reads(), pilot.posts()) == (0, 1)
+    assert pilot.entry.data["local_only"] is not initial
+    await assert_delivery_policy(pilot, local_only=not initial)
 
 
-async def test_cancelled_local_opt_in_resumes_history_checks(
-    pilot: Pilot, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("initial", [False, True])
+async def test_cancelled_mode_change_resumes_the_confirmed_policy(
+    pilot: Pilot, monkeypatch: pytest.MonkeyPatch, initial: bool
 ) -> None:
     await pilot.linked()
+    if initial:
+        await pilot.service.controls.async_set_local_only(True)
     await pilot.accept_now()
     with held_commit(monkeypatch, EPOCH_UPDATE) as hold:
         saving = pilot.hass.async_create_task(
-            pilot.service.controls.async_set_local_only(True)
+            pilot.service.controls.async_set_local_only(not initial)
         )
         await pilot.reach(hold.reached.is_set)
         saving.cancel()
@@ -1215,8 +1228,5 @@ async def test_cancelled_local_opt_in_resumes_history_checks(
             await saving
         hold.release.set()
 
-    assert not pilot.entry.data.get("local_only")
-    pilot.server.queue(RECENT, history(row()))
-    await pilot.past_grace()
-    await pilot.reach(lambda: pilot.state() == "duplicate", tick=1, within=30)
-    assert (pilot.reads(), pilot.posts()) == (1, 0)
+    assert pilot.entry.data.get("local_only", False) is initial
+    await assert_delivery_policy(pilot, local_only=initial)
