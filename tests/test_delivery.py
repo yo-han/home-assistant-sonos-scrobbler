@@ -7,7 +7,7 @@ import random
 import sqlite3
 import threading
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1931,3 +1931,52 @@ async def test_status_listener_hears_a_change_and_can_leave(pilot: Pilot) -> Non
 def test_a_fence_never_defaults_to_the_whole_history() -> None:
     with pytest.raises(TypeError):
         Fence(EPOCH, 1, ACCOUNT)  # type: ignore[call-arg]
+
+
+async def test_pro_required_pauses_history_for_the_whole_worker(rig: Rig) -> None:
+    rig.add()
+    rig.add("other", start=1000, key=KEY_B)
+    rig.server.queue(RECENT, json_reply({"error": 33}, status=403), history(row()))
+    core = rig.core()
+
+    assert await core.async_step(FENCE) is StepResult.STOPPED
+    stop = core.last_stop
+    assert stop is not None
+    assert stop.code == "pro_required"
+    assert stop.resume_at == FIRST_MOMENT + timedelta(hours=1)
+    rig.advance(3599)
+    assert await core.async_step(FENCE) is StepResult.STOPPED
+    assert core.last_stop == stop
+    assert rig.reads() == 1
+    assert rig.sent() == []
+
+    rig.advance(1)
+    assert await core.async_step(FENCE) is StepResult.WORKED
+    assert rig.reads() == 2
+    assert rig.state() == "duplicate"
+    assert rig.sent() == []
+
+
+async def test_local_mode_keeps_rate_limit_across_restart_and_original_time(
+    rig: Rig,
+) -> None:
+    local = rig.live = replace(FENCE, local_only=True)
+    rig.add()
+    rig.add("other", start=1000, key=KEY_B)
+    rig.server.queue(SCROBBLE, json_reply({"error": 29}), accepted())
+    assert await rig.core().async_step(local) is StepResult.WORKED
+    assert rig.state() == "pending"
+    assert rig.reads() == 0
+    assert len(rig.sent()) == 1
+
+    core = await rig.restart()
+    assert await core.async_step(local) is StepResult.STOPPED
+    assert core.last_stop is not None
+    assert core.last_stop.code == "rate_limited"
+    assert len(rig.sent()) == 1
+
+    rig.advance(120)
+    assert await core.async_step(local) is StepResult.WORKED
+    assert rig.state() == "sent"
+    assert [call["timestamp"] for call in rig.sent()] == [str(STARTED)] * 2
+    assert rig.reads() == 0

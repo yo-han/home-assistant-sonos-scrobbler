@@ -18,8 +18,11 @@ Home Assistant, and only when you turn on a switch.
   See [compatibility verification](docs/marketplace.md) for scope and limits.
 - The built-in Sonos integration, set up with at least one enabled speaker.
 - Spotify playing on Sonos. Other sources are not sent.
-- For sending to Last.fm: a Last.fm account and your own free API application. The
-  local sensors need neither.
+- To send to Last.fm, you need an account and your own API key. The local sensors
+  need neither. Since [1 December 2026](https://support.last.fm/t/api-update-pro-will-not-be-required-to-use-scrobbling-methods/121188),
+  Last.fm Pro is required to create a new key and to read scrobble history. An
+  existing key still works without Pro for Now Playing and
+  [scrobbling with local duplicate checks](#duplicate-checks).
 
 One installation supports one confirmed Last.fm account and up to 64 included Sonos
 players. Above 64 enabled speakers, included speakers come first and the rest fill the
@@ -203,9 +206,9 @@ language does not change existing entity ids.
 Account linking is optional and sends no listening data. Authorization requests
 happen when you submit the link flow yourself.
 
-1. Create an application at <https://www.last.fm/api/account/create>. Leave the
-   callback URL empty: this uses desktop authorization, so your Home Assistant does not
-   have to be reachable from the internet.
+1. Use your existing API application or [create one](https://www.last.fm/api/account/create)
+   with Last.fm Pro. Leave the callback URL empty. Desktop authorization works
+   without making Home Assistant reachable from the internet.
 2. Choose **Configure → Connect a Last.fm account** on the integration.
 3. Enter your API key and shared secret. Your Last.fm password is never needed.
 4. Open the Last.fm link, approve access, then return to Home Assistant and submit.
@@ -243,8 +246,8 @@ sending real track data; the other is left alone.
 
 **Scrobbling overlaps with Spotify.** A live test of 0.3.0 showed a late overlapping
 write from an existing Spotify connection. That overlap remains possible if you turn
-scrobbling on while Spotify also sends: the checks below reduce it but cannot exclude
-it, and a duplicate cannot be removed from here. Upgrading never turns scrobbling on.
+scrobbling on while Spotify also sends. A duplicate cannot be removed from here.
+Upgrading never turns scrobbling on.
 
 A switch shows what is saved, not what you clicked. Turning one on returns only after
 the ledger committed it, and fails with a message if no account is linked or storage
@@ -271,21 +274,44 @@ A track qualifies when duration is strictly above 30 seconds and observed listen
 reaches half its duration, at most 240 seconds. Pauses and downtime add no listening
 credit. Source evidence must identify Spotify; explicit exclusions take precedence.
 
-Your existing Spotify → Last.fm connection is untouched: this integration cannot see or
-change it. To reduce overlap, a queued
-play waits until the later of ten minutes after qualification and one minute after
-its expected end. Every initial dispatch, including after restart, checks dated
-Last.fm history. A matching receipt suppresses the POST; incomplete or unavailable
-history holds the play. Requests are paced, and rate limits back off globally.
+### Duplicate checks
+
+Open **Configure → Duplicate checks** on the linked integration. Your existing
+Spotify → Last.fm connection is untouched. If another client already scrobbles
+the same plays, the two clients can create duplicate entries on Last.fm.
+
+- **Default, including after upgrade.** Home Assistant checks Last.fm history
+  before each scrobble. A match suppresses the write. If the history check
+  fails, the play stays in the queue. If the API key owner lacks Pro, the
+  delivery sensor reports `pro_required` (Last.fm error 33). The worker retries
+  once an hour for the queue as a whole. Restarting, reloading or changing
+  modes can start a new check sooner.
+- **Without Pro, using an existing API key.** Turn on **Check for duplicates only
+  in Home Assistant** and submit. Home Assistant skips `user.getRecentTracks`.
+  It still identifies repeated reports of the same play locally, including
+  grouped speakers, but cannot detect a scrobble from Spotify or another client.
+  Turn the option off to restore history checks. No API error changes this setting.
+
+Changing the option keeps both switches and the current scrobbling period intact.
+It also applies to unexpired, unsent plays already queued for this account in that
+period, with their original timestamps, deadlines and retry delays. Leave the
+scrobbling switch on and keep the speaker selection and account link unchanged
+to include those plays.
+Earlier periods stay parked. Now Playing works independently in either mode.
+
+In both modes a play waits until the later of ten minutes after qualification
+and one minute after its expected end. Requests are paced and rate limits apply
+globally. Explicit rejections that permit retry retain the original timestamp
+and metadata.
 
 This does **not** provide exactly-once delivery. An independent late Spotify write
-can arrive after the check. Conservative matching and ambiguous playback can also
-miss a legitimate listen; this integration prefers that to a duplicate.
+can arrive after a history check. Conservative matching and ambiguous playback
+can also miss a legitimate listen.
 
 If a request might have succeeded but its answer was lost, the item becomes
-uncertain. It is only reconciled by history reads and is never automatically
-reposted. Explicit provider rejections that permit retry retain the original
-timestamp and metadata and get a new preflight check.
+uncertain and is never automatically reposted. With local checks only it remains
+visible until expiry, clearing the queue or restoring history checks. Only a
+history read can confirm the result.
 
 Clear queue waits for outstanding work and a committed clear before reporting success,
 and surfaces a storage error.
@@ -304,10 +330,10 @@ playing; the scrobbling switch does not.
 
 Notices are best effort and kept in memory only. A failed notice is never retried, as
 Last.fm requires; one that a cooldown or authentication stop holds back is dropped.
-Notices use the stored request pacing and stops of the delivery worker. Last.fm has no
-request to clear Now Playing: turning off or stopping prevents a queued notice, but cannot
-instantly clear what Last.fm already shows; it expires there by itself. Your Spotify →
-Last.fm connection may also update the same display.
+Notices share request pacing, rate limits and authorization stops with scrobbles.
+Turning off or stopping the integration prevents a queued notice, but cannot
+instantly clear what Last.fm already shows. The integration lets it expire there.
+Your Spotify → Last.fm connection may also update the same display.
 
 ## Current track sensor
 
@@ -363,7 +389,8 @@ shows music.
 Observation counters are estimates, not proof that music was audible.
 The observation sensor is aggregated across selected groups; it does not create one
 scrobble per follower. The delivery sensor distinguishes disabled, grace waiting,
-retrying, authentication required, uncertain and storage-error states.
+retrying, Pro required for history checks, authentication required, uncertain and
+storage-error states.
 
 After a restart with only Now Playing on, the delivery sensor shows a stored
 authentication stop, cooldown or unreadable stop straight away, before another notice is
@@ -379,8 +406,8 @@ A large forward clock error can leave delivery waiting when the clock is correct
 backwards; it fails closed rather than guessing that old work is safe to repeat.
 
 Backups can contain both queue metadata and credentials. Restoring an older backup
-can lose later local receipts; preflight checks reduce that risk but cannot make a
-backup restore exactly-once. The integration does not erase data from older backups.
+can lose later local receipts. Last.fm history checks can reduce the risk of
+duplicates after a restore. The integration does not erase data from older backups.
 
 ## Reset behavior
 
@@ -390,7 +417,8 @@ backup restore exactly-once. The integration does not erase data from older back
 | Speaker selection change | The speakers that stay keep observing; a speaker that left ends at once | Deselected identity markers are purged; with scrobbling on a new period starts, so all queued plays park; both switches stay |
 | A switch turned off | Observation continues | Queue remains subject to expiry; no new dispatch of that feature |
 | Scrobbling turned on | Observation continues | Earlier rows stay parked until expiry; only new listens count |
-| Account unlinked or replaced | Observation continues | Both switches off; work stays bound to its original destination |
+| Duplicate checks changed | Observation continues | Both switches and the current period stay in place. Eligible queued plays follow the new setting |
+| Account unlinked or replaced | Observation continues | Both switches turn off and history checks reset to the default. Work stays bound to its original destination |
 | Clear queue | Observation continues | Queued metadata is discarded after a committed clear; dedupe identities remain |
 | Integration deleted | Observation stops | Config credentials and the integration's ledger/journal are removed after writers stop |
 
@@ -435,6 +463,7 @@ that alone is not evidence; a podcast exposed only as Spotify Connect may qualif
 | A speaker has an old name such as `include` in its entity id | Entity ids stay on upgrade so automations keep working; rename it in Home Assistant if you prefer |
 | The sensor shows another room | Another included room started a track later; see [Rooms and groups](#rooms-and-groups) |
 | Two rows on Last.fm for one listen | Most likely Spotify and this integration both scrobbled; turn scrobbling off here |
+| Delivery status or `error_code` says `pro_required` | The key owner needs Pro for history checks. To use an existing key without Pro, see [Duplicate checks](#duplicate-checks) |
 | Delivery status says reauthorization is required | Last.fm rejected the key or session; link the account again |
 | Delivery status says storage error | Reload the integration, see [Local storage and status](#local-storage-and-status) |
 

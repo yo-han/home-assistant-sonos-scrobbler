@@ -43,6 +43,7 @@ from .const import (
     CONF_ENTITY_REGISTRY_IDS,
     CONF_LASTFM,
     CONF_LASTFM_LINK_REVISION,
+    CONF_LOCAL_ONLY,
     CONF_OUTBOX_CREATED,
     CONF_SCROBBLING_SINCE,
     DOMAIN,
@@ -125,6 +126,7 @@ class DeliveryStatus(StrEnum):
     WAITING_GRACE = "waiting_grace"
     RETRYING = "retrying"
     AUTH_REQUIRED = "auth_required"
+    PRO_REQUIRED = "pro_required"
     STORAGE_ERROR = "storage_error"
     UNCERTAIN = "uncertain"
 
@@ -148,6 +150,7 @@ class Fence:
     link_revision: int
     account_hash: bytes = field(repr=False)
     since: int  # Required: 0 opens the whole ledger, so it must be someone's choice.
+    local_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,6 +285,7 @@ class DeliveryCore:
         self._recovered = False
         self._bound_to: Fence | None = None
         self._high_water = 0
+        self._history_retry_at: datetime | None = None
         self._halted: StepStop | None = None
         self._last_stop: StepStop | None = None
 
@@ -308,7 +312,12 @@ class DeliveryCore:
         await self._async_start(fence)
         await self._async_check_gates(fence)
         now = self._clock()
-        item = await self._store(fence, self._outbox.async_next_ready(now, fence.since))
+        item = await self._store(
+            fence,
+            self._outbox.async_next_ready(
+                now, fence.since, local_only=fence.local_only
+            ),
+        )
         if item is None:
             return StepResult.IDLE
         if item.account_hash != fence.account_hash:
@@ -319,11 +328,24 @@ class DeliveryCore:
             return StepResult.WORKED
 
         client = self._client_for(fence)
+        if fence.local_only:
+            # The scheduler skips uncertain rows. Never give one a second POST,
+            # even if a future selector starts returning it by mistake.
+            if item.state not in (DeliveryState.PENDING, DeliveryState.HELD):
+                raise self._halt("invalid_data")
+            await self._async_send(fence, client, item)
+            return StepResult.WORKED
+
         window = history_window(item.started_at, item.duration)
         history = await client.async_history(*window, lambda: self._async_page(fence))
         self._require_current(fence)
         self._require_clock()
         if isinstance(history, HistoryUnknown):
+            if history.reason == "pro_required":
+                # This restriction applies to every history read for this key.
+                # Leave the row due so changing mode can process it immediately.
+                self._history_retry_at = self._clock() + timedelta(hours=1)
+                raise self._pro_stop(self._history_retry_at)
             if history.rate_limited:
                 await self._async_limit_calls(fence, item.read_attempts + 1)
             elif history.auth_required:
@@ -362,6 +384,7 @@ class DeliveryCore:
             )
             await self._async_purge_other_accounts(fence)
             self._bound_to = fence
+            self._history_retry_at = None
 
     async def _async_purge_other_accounts(self, fence: Fence) -> None:
         await self._store(
@@ -390,6 +413,15 @@ class DeliveryCore:
                     "rate_limited", DeliveryStatus.RETRYING, _moment(limited_until)
                 )
             )
+        if (
+            self._history_retry_at is not None
+            and self._clock() < self._history_retry_at
+        ):
+            raise self._pro_stop(self._history_retry_at)
+
+    @staticmethod
+    def _pro_stop(until: datetime) -> _Stopped:
+        return _Stopped(StepStop("pro_required", DeliveryStatus.PRO_REQUIRED, until))
 
     async def _async_stored_seconds(self, fence: Fence, key: str) -> int:
         """Read a stored time; an unreadable one must not open a gate."""
@@ -728,6 +760,7 @@ _STATUS_PRIORITY = (
     DeliveryStatus.STORAGE_ERROR,
     DeliveryStatus.DISABLED,
     DeliveryStatus.AUTH_REQUIRED,
+    DeliveryStatus.PRO_REQUIRED,
     DeliveryStatus.UNCERTAIN,
     DeliveryStatus.RETRYING,
     DeliveryStatus.WAITING_GRACE,
@@ -740,6 +773,7 @@ PUBLISHED_ERROR_CODES = frozenset(
         "clock_regressed",
         "rate_limited",
         "auth_required",
+        "pro_required",
         "storage_error",
         "storage_corrupt",
         "storage_missing",
@@ -865,6 +899,7 @@ class DeliveryService:
             self.async_prepare_ledger,
             self.async_settle,
             self._async_latest_queued_start,
+            self._async_drain_chain,
             lambda: not self._stopping,
         )
         self.speakers = SpeakerControl(hass, entry, self.controls)
@@ -1126,6 +1161,8 @@ class DeliveryService:
             data.get(CONF_LASTFM_LINK_REVISION, 0),
             account_hash(link[CONF_ACCOUNT_NAME]),
             since,
+            local_only=feature is Feature.SCROBBLING
+            and data.get(CONF_LOCAL_ONLY) is True,
         )
 
     def _entry_epoch(self) -> int:
@@ -1431,12 +1468,14 @@ class DeliveryService:
                     self._async_set_activity(DeliveryStatus.READY)
                 elif result is StepResult.IDLE:
                     wake_at = await self._async_settled(
-                        outbox.async_next_wake(fence.since)
+                        outbox.async_next_wake(fence.since, local_only=fence.local_only)
                     )
                     # Grace is for rows that have made no attempt yet; a backoff
                     # or a read hold is a retry.
                     retrying = wake_at is not None and await self._async_settled(
-                        outbox.async_next_wake_is_retry(fence.since)
+                        outbox.async_next_wake_is_retry(
+                            fence.since, local_only=fence.local_only
+                        )
                     )
                     self._async_set_activity(
                         DeliveryStatus.READY

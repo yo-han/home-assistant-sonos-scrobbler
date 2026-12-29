@@ -1109,3 +1109,27 @@ async def test_no_sender_can_start_during_a_full_reap(
             await pilot.unload()
 
     assert reaped == [trigger]
+
+
+@pytest.mark.parametrize("initial", [False, True])
+async def test_failed_duplicate_check_change_keeps_history_protection(
+    pilot: Pilot, monkeypatch: pytest.MonkeyPatch, initial: bool
+) -> None:
+    await pilot.linked()
+    if initial:
+        await pilot.service.controls.async_set_local_only(True)
+    await pilot.accept_now()
+
+    with monkeypatch.context() as patch:
+        fail_on(patch, EPOCH_UPDATE, message="canary-sqlite-text")
+        with pytest.raises(HomeAssistantError) as fault:
+            await pilot.service.controls.async_set_local_only(not initial)
+        assert fault.value.translation_key == "storage_error"
+
+    assert pilot.service.status.status is DeliveryStatus.STORAGE_ERROR
+    assert not pilot.entry.data.get("local_only")
+    pilot.server.queue(RECENT, history(row()))
+    await pilot.restart()
+    await pilot.past_grace()
+    await pilot.reach(lambda: pilot.state() == "duplicate", tick=1, within=30)
+    assert (pilot.reads(), pilot.posts()) == (1, 0)

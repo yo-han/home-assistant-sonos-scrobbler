@@ -937,6 +937,32 @@ def test_next_wake_is_the_earliest_waiting_row(store: OutboxStore) -> None:
     assert store.next_wake() == at(900)
 
 
+def test_local_queue_skips_uncertain_and_parked_but_keeps_retry_times(
+    store: OutboxStore,
+) -> None:
+    since = int(at(0).timestamp())
+    add(store, "parked", start=-1, key=KEY_B, now=100, ready=200)
+    store.hold("parked", at(250), "http_status")
+    uncertain(store, "lost", start=0)
+    add(store, "fresh", start=200, ready=800)
+    add(store, "held", start=400, now=500, ready=700)
+    store.hold("held", at(900), "http_status")
+
+    assert store.next_ready(at(799), since, local_only=True) is None
+    assert store.next_wake(since, local_only=True) == at(800)
+    assert not store.next_wake_is_retry(since, local_only=True)
+    fresh = store.next_ready(at(800), since, local_only=True)
+    assert fresh is not None and fresh.id == "fresh"
+    store.finalize("fresh", DeliveryState.SENT, "accepted")
+
+    assert store.next_wake(since, local_only=True) == at(900)
+    assert store.next_wake_is_retry(since, local_only=True)
+    held = store.next_ready(at(900), since, local_only=True)
+    assert held is not None and held.id == "held"
+    assert held.started_at == int(at(400).timestamp())
+    assert held.deadline == at(500 + ACTIVE_RETENTION_SECONDS)
+
+
 def test_status_counts_without_metadata(store: OutboxStore, path: Path) -> None:
     empty = store.status(at(0))
     assert empty == OutboxStatus(

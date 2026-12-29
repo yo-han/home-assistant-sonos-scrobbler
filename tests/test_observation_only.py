@@ -79,6 +79,7 @@ EXTRA_ALLOWED_MODULES = {
     "lastfm.py": {"aiohttp", "asyncio", "json"},
     "lastfm_delivery.py": {"aiohttp", "asyncio", "json"},
     "lastfm_flow.py": {
+        "homeassistant.exceptions",
         "homeassistant.helpers.aiohttp_client",
         "homeassistant.helpers.dispatcher",
     },

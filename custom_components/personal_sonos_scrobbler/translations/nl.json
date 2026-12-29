@@ -45,12 +45,13 @@
           "connect": "Een Last.fm-account koppelen",
           "replace": "Het gekoppelde account vervangen",
           "disconnect": "Het gekoppelde account ontkoppelen",
-          "clear_queue": "De wachtrij met luisterbeurten wissen"
+          "clear_queue": "De wachtrij met luisterbeurten wissen",
+          "duplicate_checks": "Controle op dubbele scrobbles"
         }
       },
       "credentials": {
         "title": "Je Last.fm-API-applicatie",
-        "description": "Vul de waarden van je eigen API-applicatie in. Je Last.fm-wachtwoord is nooit nodig.",
+        "description": "Vul de waarden van je eigen API-applicatie in. Je Last.fm-wachtwoord is nooit nodig. Voor een nieuwe API-sleutel heb je Last.fm Pro nodig. Met een bestaande sleutel kun je zonder Pro Now Playing gebruiken en scrobbelen met lokale controle.",
         "data": {
           "api_key": "API-sleutel",
           "shared_secret": "Shared secret"
@@ -79,6 +80,13 @@
       "clear_queue": {
         "title": "Wachtrij wissen",
         "description": "Dit verwijdert de luisterbeurten die op verzending wachten, samen met hun metadata, uit de lokale wachtrij. Kopieën in bestaande back-ups blijven bestaan. Luisterbeurten die al verstuurd zijn, blijven op Last.fm staan."
+      },
+      "duplicate_checks": {
+        "title": "Controle op dubbele scrobbles",
+        "description": "Standaard controleert Home Assistant je Last.fm-geschiedenis vóór het verzenden. Daarvoor heeft de eigenaar van de API-sleutel Last.fm Pro nodig.\n\nBij alleen lokale controle ziet Home Assistant niet wat Spotify of een andere app al heeft verstuurd. Je kunt dubbele scrobbles krijgen. De keuze geldt ook voor nog geldige, onverzonden luisterbeurten in de wachtrij van dit account uit de huidige scrobbelperiode. Bij een onzekere uitkomst wordt een luisterbeurt nooit opnieuw verstuurd.",
+        "data": {
+          "local_only": "Alleen in Home Assistant op dubbelen controleren"
+        }
       }
     },
     "error": {
@@ -103,7 +111,8 @@
       "link_failed": "Last.fm heeft de autorisatie niet afgerond. Er is niets gewijzigd; begin opnieuw.",
       "queue_cleared": "De wachtrij met luisterbeurten is gewist.",
       "stale_delivery_flow": "Scrobbelen of het account is intussen gewijzigd. Deze poging heeft niets gewijzigd; begin opnieuw.",
-      "storage_error": "De lokale opslag is mislukt, dus deze wijziging is niet bevestigd. Een koppeling of ontkoppeling is al toegepast in Home Assistant en de wachtrij is mogelijk niet gewist. Controleer de sensor Verzendstatus."
+      "storage_error": "De lokale opslag is mislukt. Deze wijziging is niet bevestigd. Een gevraagde koppeling of ontkoppeling is al toegepast in Home Assistant. Controleer de verzendstatus en de wachtrij voordat je het opnieuw probeert.",
+      "duplicate_checks_saved": "De instelling voor dubbele scrobbles is opgeslagen."
     }
   },
   "entity": {
@@ -128,7 +137,8 @@
           "retrying": "Opnieuw proberen",
           "auth_required": "Opnieuw autoriseren nodig",
           "storage_error": "Opslagfout",
-          "uncertain": "Onzeker"
+          "uncertain": "Onzeker",
+          "pro_required": "Last.fm Pro nodig voor de geschiedeniscontrole"
         }
       },
       "current_track": {

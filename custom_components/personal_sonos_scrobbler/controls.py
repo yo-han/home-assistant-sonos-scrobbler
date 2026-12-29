@@ -34,6 +34,7 @@ from .const import (
     CONF_HISTORICAL_DELIVERY,
     CONF_LASTFM,
     CONF_LASTFM_LINK_REVISION,
+    CONF_LOCAL_ONLY,
     CONF_NOW_PLAYING,
     CONF_NOW_PLAYING_EPOCH,
     CONF_SCROBBLING,
@@ -131,6 +132,7 @@ class FeatureControl:
         prepare_ledger: Callable[[], Awaitable[None]],
         settle: Callable[[], Awaitable[None]],
         latest_queued_start: Callable[[], Awaitable[int | None]],
+        drain_plays: Callable[[], Awaitable[None]],
         is_open: Callable[[], bool],
     ) -> None:
         """Take the ledger steps of the delivery service, which owns the file."""
@@ -139,6 +141,7 @@ class FeatureControl:
         self._prepare_ledger = prepare_ledger
         self._settle = settle
         self._latest_queued_start = latest_queued_start
+        self._drain_plays = drain_plays
         self._is_open = is_open
         self._enabling = {feature: asyncio.Lock() for feature in Feature}
         # Not the lock's own state: it reads as free before its next waiter woke.
@@ -203,6 +206,37 @@ class FeatureControl:
         except OutboxError as error:
             # Off stands in the entry; only surviving a crash is not proven.
             _LOGGER.warning("Switching off is not in the ledger: %s", error.code)
+
+    async def async_set_local_only(self, enabled: bool) -> None:
+        """Replace only the scrobbling worker, keeping the current period intact."""
+        feature = Feature.SCROBBLING
+        data = self._entry.data
+        epoch = feature_epoch(data, feature)
+        revision = data.get(CONF_LASTFM_LINK_REVISION, 0)
+        self._require_unchanged(feature, epoch, revision)
+        previous = data.get(CONF_LOCAL_ONLY) is True
+        if enabled is previous:
+            return
+
+        # A qualified play still waiting for its enqueue would lose its fence.
+        # Drain it before committing a new policy for this same period.
+        await self._drain_plays()
+        self._require_unchanged(feature, epoch, revision)
+        if self._requests[feature]:
+            raise _failure("changed_meanwhile")
+        epoch += 1
+        self._write(
+            {**self._entry.data, CONF_DELIVERY_EPOCH: epoch, CONF_LOCAL_ONLY: enabled}
+        )
+        try:
+            await self._settle()
+        except OutboxError:
+            self._require_unchanged(feature, epoch, revision)
+            # A failed save must never enable local-only sending on reload.
+            if enabled:
+                self._write({**self._entry.data, CONF_LOCAL_ONLY: False})
+            raise _failure("storage_error") from None
+        self._require_unchanged(feature, epoch, revision)
 
     async def async_change_selection(
         self, registry_ids: list[str], rebind: Callable[[list[str]], None]

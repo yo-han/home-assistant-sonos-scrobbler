@@ -15,6 +15,7 @@ CONF_HISTORICAL_DELIVERY = "historical_delivery"
 CONF_NOW_PLAYING = "now_playing_enabled"
 CONF_NOW_PLAYING_EPOCH = "now_playing_epoch"
 CONF_SCROBBLING = "scrobbling_enabled"
+CONF_LOCAL_ONLY = "local_only"  # Only True permits skipping Last.fm history.
 CONF_SCROBBLING_SINCE = "scrobbling_since"  # UTC seconds, None while off
 # The epoch of the ledger and its scrobbling worker.
 CONF_DELIVERY_EPOCH = "delivery_epoch"
