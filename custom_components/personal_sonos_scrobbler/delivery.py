@@ -552,16 +552,22 @@ class DeliveryCore:
             )
         else:
             attempt = item.attempts + 1
+            retry_at = self._after_backoff(attempt)
+            # A stale response can only settle its row. For a live one, a mode
+            # change must not separate the retry commit from the shared stop.
+            shared_stop = None
+            if self._is_current(fence):
+                if result.outcome is ScrobbleOutcome.AUTH_REQUIRED:
+                    shared_stop = (_AUTH_REQUIRED_KEY, fence.link_revision)
+                elif result.rate_limited:
+                    until = _epoch_seconds(self._after_backoff(attempt))
+                    shared_stop = (_RATE_LIMITED_KEY, until)
             await self._store(
                 fence,
                 self._outbox.async_retry_later(
-                    item.id, self._after_backoff(attempt), result.reason
+                    item.id, retry_at, result.reason, shared_stop
                 ),
             )
-            if result.outcome is ScrobbleOutcome.AUTH_REQUIRED:
-                await self._async_require_auth(fence)
-            elif result.rate_limited:
-                await self._async_limit_calls(fence, attempt)
 
     async def _async_expire(self, fence: Fence, item: OutboxItem) -> None:
         """End a queued row past retention; its metadata must not leave anymore."""
@@ -1371,7 +1377,12 @@ class DeliveryService:
                 self._notice_gates.status, self._notice_gates.error_code
             )
             return
-        if fence is None or outbox is None or self._worker is not None:
+        if (
+            fence is None
+            or outbox is None
+            or self._worker is not None
+            or self.controls.local_opt_in_pending
+        ):
             self._async_publish()
             return
         core = DeliveryCore(

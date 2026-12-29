@@ -981,6 +981,29 @@ async def test_auth_required_stops_all_calls_until_relink(
     assert len(rig.sent()) == 2
 
 
+@pytest.mark.parametrize("code", [9, 29])
+async def test_failed_shared_stop_commit_rolls_back_the_retry(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    rig.add()
+    # Do not let the clock watermark write trigger the injected failure.
+    rig.store.meta_set("clock_high_water", str(int(rig.now.timestamp())))
+    rig.server.queue(RECENT, history())
+    rig.server.queue(SCROBBLE, json_reply({"error": code}))
+    core = rig.core()
+
+    with monkeypatch.context() as patch:
+        fail_commit_after(patch, "INSERT OR REPLACE INTO meta")
+        assert await core.async_step(FENCE) is StepResult.STOPPED
+
+    assert core.last_stop is not None
+    assert core.last_stop.status is DeliveryStatus.STORAGE_ERROR
+    assert len(rig.sent()) == 1
+    assert rig.state() == "in_flight"
+    assert rig.store.meta_get("auth_required") is None
+    assert rig.store.meta_get("rate_limited_until") is None
+
+
 async def test_auth_failure_of_a_stale_post_leaves_no_marker(rig: Rig) -> None:
     rig.add()
     rig.server.queue(RECENT, history())

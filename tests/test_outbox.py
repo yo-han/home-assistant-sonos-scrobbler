@@ -705,6 +705,22 @@ def test_retry_later_returns_the_claim_to_pending_for_a_new_preflight(
     assert attempts_of(path) == (2, 0)
 
 
+@pytest.mark.parametrize("key", ["epoch", "clock_high_water", "now_playing_epoch"])
+def test_a_shared_stop_cannot_change_worker_epochs_or_the_clock(
+    store: OutboxStore, path: Path, key: str
+) -> None:
+    add(store)
+    assert store.claim_in_flight("occ", DeliveryState.PENDING, EPOCH)
+    before = store.meta_get(key)
+
+    with pytest.raises(OutboxError) as caught:
+        store.retry_later("occ", at(900), "auth_error", (key, 99))
+
+    assert caught.value.code == "unknown_meta_key"
+    assert store.meta_get(key) == before
+    assert state_of(path) == "in_flight"
+
+
 def test_hold_refuses_an_attempt_in_flight(store: OutboxStore, path: Path) -> None:
     add(store)
     store.claim_in_flight("occ", DeliveryState.PENDING, EPOCH)

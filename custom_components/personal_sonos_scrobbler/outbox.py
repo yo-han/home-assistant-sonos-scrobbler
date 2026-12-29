@@ -46,9 +46,8 @@ _PRIVATE_FILE_MODE = 0o600
 _GROUP_AND_OTHER_BITS = 0o077
 _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _REASON = re.compile(r"[a-z0-9_]{1,64}")
-_WRITABLE_META = frozenset(
-    {"rate_limited_until", "auth_required", "clock_high_water", "now_playing_epoch"}
-)
+_SHARED_STOPS = frozenset({"rate_limited_until", "auth_required"})
+_WRITABLE_META = _SHARED_STOPS | {"clock_high_water", "now_playing_epoch"}
 _ACTIVE = "('pending', 'held', 'in_flight', 'uncertain')"
 # Active rows nobody is working on; an attempt in flight belongs to its worker.
 _WAITING = "('pending', 'held', 'uncertain')"
@@ -586,14 +585,27 @@ class OutboxStore:
                 )
 
     @_fixed_errors
-    def retry_later(self, item_id: str, not_before: datetime, reason: str) -> None:
-        """Requeue an attempt the provider explicitly did not accept."""
-        self._transition(
-            item_id,
-            "('in_flight')",
-            "state = 'pending', not_before = ?, reason = ?",
-            (_seconds(not_before), _checked_reason(reason)),
-        )
+    def retry_later(
+        self,
+        item_id: str,
+        not_before: datetime,
+        reason: str,
+        shared_stop: tuple[str, int] | None = None,
+    ) -> None:
+        """Commit a rejected attempt and any stop for other requests together."""
+        with _transaction(self._path) as connection:
+            self._move(
+                connection,
+                item_id,
+                "('in_flight')",
+                "state = 'pending', not_before = ?, reason = ?",
+                (_seconds(not_before), _checked_reason(reason)),
+            )
+            if shared_stop is not None:
+                key, value = shared_stop
+                if key not in _SHARED_STOPS:
+                    raise OutboxError("unknown_meta_key")
+                self._write_meta(connection, key, str(value))
 
     @_fixed_errors
     def hold(self, item_id: str, not_before: datetime, reason: str) -> None:
@@ -880,9 +892,13 @@ class OutboxStore:
         if key not in _WRITABLE_META:
             raise OutboxError("unknown_meta_key")
         with _transaction(self._path) as connection:
-            connection.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value)
-            )
+            self._write_meta(connection, key, value)
+
+    @staticmethod
+    def _write_meta(connection: sqlite3.Connection, key: str, value: str) -> None:
+        connection.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value)
+        )
 
     @staticmethod
     def _record_alias(
@@ -1077,10 +1093,16 @@ class AsyncOutbox:
         await self._async_run(self._store.finalize, item_id, state, reason)
 
     async def async_retry_later(
-        self, item_id: str, not_before: datetime, reason: str
+        self,
+        item_id: str,
+        not_before: datetime,
+        reason: str,
+        shared_stop: tuple[str, int] | None = None,
     ) -> None:
         """Mirror OutboxStore.retry_later."""
-        await self._async_run(self._store.retry_later, item_id, not_before, reason)
+        await self._async_run(
+            self._store.retry_later, item_id, not_before, reason, shared_stop
+        )
 
     async def async_hold(self, item_id: str, not_before: datetime, reason: str) -> None:
         """Mirror OutboxStore.hold."""

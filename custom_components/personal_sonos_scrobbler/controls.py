@@ -146,6 +146,12 @@ class FeatureControl:
         self._enabling = {feature: asyncio.Lock() for feature in Feature}
         # Not the lock's own state: it reads as free before its next waiter woke.
         self._requests = dict.fromkeys(Feature, 0)
+        self._local_opt_in_pending = False
+
+    @property
+    def local_opt_in_pending(self) -> bool:
+        """Delay dispatch and other forms while local consent is unconfirmed."""
+        return self._local_opt_in_pending
 
     def is_on(self, feature: Feature) -> bool:
         """Return the confirmed setting."""
@@ -207,13 +213,17 @@ class FeatureControl:
             # Off stands in the entry; only surviving a crash is not proven.
             _LOGGER.warning("Switching off is not in the ledger: %s", error.code)
 
-    async def async_set_local_only(self, enabled: bool) -> None:
+    async def async_set_local_only(
+        self, enabled: bool, *, form_open: Callable[[], bool] = lambda: True
+    ) -> None:
         """Replace only the scrobbling worker, keeping the current period intact."""
         feature = Feature.SCROBBLING
         data = self._entry.data
         epoch = feature_epoch(data, feature)
         revision = data.get(CONF_LASTFM_LINK_REVISION, 0)
         self._require_unchanged(feature, epoch, revision)
+        if self._local_opt_in_pending:
+            raise _failure("changed_meanwhile")
         previous = data.get(CONF_LOCAL_ONLY) is True
         if enabled is previous:
             return
@@ -222,21 +232,35 @@ class FeatureControl:
         # Drain it before committing a new policy for this same period.
         await self._drain_plays()
         self._require_unchanged(feature, epoch, revision)
-        if self._requests[feature]:
+        if self._requests[feature] or not form_open():
             raise _failure("changed_meanwhile")
+        # Home Assistant may persist the entry while SQLite is committing.
+        # Restore history immediately, but never save an opt-in provisionally.
         epoch += 1
-        self._write(
-            {**self._entry.data, CONF_DELIVERY_EPOCH: epoch, CONF_LOCAL_ONLY: enabled}
-        )
+        self._local_opt_in_pending = enabled
         try:
+            self._write(
+                {**self._entry.data, CONF_DELIVERY_EPOCH: epoch, CONF_LOCAL_ONLY: False}
+            )
             await self._settle()
+            if enabled:
+                # A play can qualify while the new epoch is being saved.
+                await self._drain_plays()
+            self._require_unchanged(feature, epoch, revision)
+            if enabled:
+                if not form_open():
+                    raise _failure("changed_meanwhile")
+                self._hass.config_entries.async_update_entry(
+                    self._entry, data={**self._entry.data, CONF_LOCAL_ONLY: True}
+                )
         except OutboxError:
             self._require_unchanged(feature, epoch, revision)
-            # A failed save must never enable local-only sending on reload.
-            if enabled:
-                self._write({**self._entry.data, CONF_LOCAL_ONLY: False})
             raise _failure("storage_error") from None
-        self._require_unchanged(feature, epoch, revision)
+        finally:
+            if enabled:
+                # A cancelled form must also let the history worker resume.
+                self._local_opt_in_pending = False
+                self._notify_change()
 
     async def async_change_selection(
         self, registry_ids: list[str], rebind: Callable[[list[str]], None]
@@ -294,6 +318,10 @@ class FeatureControl:
     @callback
     def _write(self, data: Mapping[str, Any]) -> None:
         self._hass.config_entries.async_update_entry(self._entry, data=data)
+        self._notify_change()
+
+    @callback
+    def _notify_change(self) -> None:
         async_dispatcher_send(
             self._hass, SIGNAL_LASTFM_LINK_CHANGED.format(self._entry.entry_id)
         )

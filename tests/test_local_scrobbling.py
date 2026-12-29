@@ -2,10 +2,12 @@
 
 from dataclasses import replace
 
+import pytest
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.util import dt as dt_util
 
 from custom_components.personal_sonos_scrobbler.const import (
+    CONF_DELIVERY_EPOCH,
     CONF_ENTITY_REGISTRY_IDS,
     CONF_SCROBBLING_SINCE,
 )
@@ -17,11 +19,12 @@ from tests.delivery_harness import (
     STARTED,
     Pilot,
     accepted,
+    held_commit,
     history,
     row,
 )
 from tests.helpers import Room, choose, start_options
-from tests.lastfm_server import Reply
+from tests.lastfm_server import Reply, json_reply
 from tests.outbox_support import META, OTHER_ACCOUNT, qualified, write
 
 
@@ -233,6 +236,44 @@ async def test_change_during_a_post_preserves_uncertainty_without_blocking(
     assert pilot.state() == "sent"
     assert pilot.service.status.uncertain_count == 0
     assert methods(pilot) == [RECENT, SCROBBLE, SCROBBLE, RECENT]
+
+
+@pytest.mark.parametrize(("code", "stop"), [(9, "auth_required"), (29, "rate_limited")])
+async def test_mode_change_during_retry_commit_keeps_the_shared_stop(
+    pilot: Pilot, monkeypatch: pytest.MonkeyPatch, code: int, stop: str
+) -> None:
+    await pilot.linked()
+    pilot.server.requests.clear()
+    await pilot.accept_now()
+    await pilot.accept_now("next", start=300)
+    pilot.server.queue(RECENT, history())
+    pilot.server.queue(SCROBBLE, json_reply({"error": code}), accepted(STARTED + 300))
+    epoch = pilot.entry.data[CONF_DELIVERY_EPOCH]
+
+    with held_commit(monkeypatch, "UPDATE plays SET state = 'pending'") as hold:
+        await pilot.past_grace(1100)
+        await pilot.reach(hold.reached.is_set, tick=1, within=30)
+        changing = pilot.hass.async_create_task(set_local(pilot, True))
+        await pilot.reach(lambda: pilot.entry.data[CONF_DELIVERY_EPOCH] != epoch)
+        hold.release.set()
+        await changing
+
+    # Both plays are due. The second must respect the first one's rejection,
+    # even when the worker that received it was cancelled during the commit.
+    for restart in (False, True):
+        if restart:
+            await pilot.restart()
+        await pilot.reach(
+            lambda: pilot.posts() > 1 or pilot.service.status.error_code == stop,
+            tick=1,
+            within=30,
+        )
+        assert methods(pilot) == [RECENT, SCROBBLE]
+        assert pilot.service.status.error_code == stop
+        assert pilot.rows("SELECT state, attempts FROM plays ORDER BY started_at") == [
+            ("pending", 1),
+            ("pending", 0),
+        ]
 
 
 async def test_opt_in_keeps_a_qualified_play_still_waiting_to_enqueue(

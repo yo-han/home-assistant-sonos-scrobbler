@@ -56,7 +56,7 @@ from tests.delivery_harness import (
     page,
     row,
 )
-from tests.helpers import link_account
+from tests.helpers import choose, link_account, start_options
 from tests.lastfm_server import Reply, session_reply
 from tests.outbox_support import (
     KEY_B,
@@ -1130,6 +1130,93 @@ async def test_failed_duplicate_check_change_keeps_history_protection(
     assert not pilot.entry.data.get("local_only")
     pilot.server.queue(RECENT, history(row()))
     await pilot.restart()
+    await pilot.past_grace()
+    await pilot.reach(lambda: pilot.state() == "duplicate", tick=1, within=30)
+    assert (pilot.reads(), pilot.posts()) == (1, 0)
+
+
+@pytest.mark.parametrize("interrupt", ["off", "abort"])
+async def test_interrupted_local_opt_in_cannot_leave_late_consent(
+    pilot: Pilot, monkeypatch: pytest.MonkeyPatch, interrupt: str
+) -> None:
+    await pilot.linked()
+    menu = await start_options(pilot.hass, pilot.entry)
+    form = await choose(pilot.hass, menu, "duplicate_checks")
+    with held_commit(monkeypatch, EPOCH_UPDATE) as hold:
+        saving = pilot.hass.async_create_task(
+            pilot.hass.config_entries.options.async_configure(
+                form["flow_id"], {"local_only": True}
+            )
+        )
+        await pilot.reach(hold.reached.is_set)
+        snapshot = dict(pilot.entry.data)
+        stopping = None
+        if interrupt == "off":
+            stopping = pilot.hass.async_create_task(
+                pilot.press(Feature.SCROBBLING, "turn_off")
+            )
+            await pilot.reach(lambda: not pilot.is_on(Feature.SCROBBLING))
+        else:
+            pilot.hass.config_entries.options.async_abort(form["flow_id"])
+        hold.release.set()
+        result = await saving
+        if stopping is not None:
+            await stopping
+
+    assert result["reason"] == "stale_delivery_flow"
+    assert not pilot.entry.data.get("local_only")
+    # Home Assistant can also persist a config snapshot during the SQLite commit.
+    assert not snapshot.get("local_only")
+    await pilot.restart()
+    if interrupt == "off":
+        await pilot.press(Feature.SCROBBLING, "turn_on")
+    await pilot.accept_now()
+    pilot.server.queue(RECENT, history(row()))
+    await pilot.past_grace()
+    await pilot.reach(lambda: pilot.state() == "duplicate", tick=1, within=30)
+    assert (pilot.reads(), pilot.posts()) == (1, 0)
+
+
+async def test_local_opt_in_excludes_another_form_until_the_commit(
+    pilot: Pilot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await pilot.linked()
+    with held_commit(monkeypatch, EPOCH_UPDATE) as hold:
+        saving = pilot.hass.async_create_task(
+            pilot.service.controls.async_set_local_only(True)
+        )
+        await pilot.reach(hold.reached.is_set)
+        menu = await start_options(pilot.hass, pilot.entry)
+        other = await choose(pilot.hass, menu, "duplicate_checks")
+        pilot.accept(qualified())
+        hold.release.set()
+        await saving
+
+    assert other.get("reason") == "stale_delivery_flow"
+    assert pilot.entry.data["local_only"] is True
+    pilot.server.queue(SCROBBLE, accepted())
+    await pilot.past_grace()
+    await pilot.reach(lambda: pilot.state() == "sent", tick=1, within=30)
+    assert (pilot.reads(), pilot.posts()) == (0, 1)
+
+
+async def test_cancelled_local_opt_in_resumes_history_checks(
+    pilot: Pilot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await pilot.linked()
+    await pilot.accept_now()
+    with held_commit(monkeypatch, EPOCH_UPDATE) as hold:
+        saving = pilot.hass.async_create_task(
+            pilot.service.controls.async_set_local_only(True)
+        )
+        await pilot.reach(hold.reached.is_set)
+        saving.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await saving
+        hold.release.set()
+
+    assert not pilot.entry.data.get("local_only")
+    pilot.server.queue(RECENT, history(row()))
     await pilot.past_grace()
     await pilot.reach(lambda: pilot.state() == "duplicate", tick=1, within=30)
     assert (pilot.reads(), pilot.posts()) == (1, 0)

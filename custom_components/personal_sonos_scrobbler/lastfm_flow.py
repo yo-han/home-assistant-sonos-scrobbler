@@ -279,6 +279,8 @@ class LastFmOptionsFlow(OptionsFlow):
         service = delivery_service(self.hass, self.handler)
         if service is None:
             return self.async_abort(reason=LinkAbort.STORAGE_ERROR)
+        if service.controls.local_opt_in_pending:
+            return self.async_abort(reason=LinkAbort.STALE_DELIVERY_FLOW)
         if user_input is None:
             entry = self.hass.config_entries.async_get_known_entry(self.handler)
             current = entry.data.get(CONF_LOCAL_ONLY) is True
@@ -290,7 +292,9 @@ class LastFmOptionsFlow(OptionsFlow):
                 ),
             )
         try:
-            await service.controls.async_set_local_only(user_input[CONF_LOCAL_ONLY])
+            await service.controls.async_set_local_only(
+                user_input[CONF_LOCAL_ONLY], form_open=lambda: not self._closed
+            )
         except HomeAssistantError as error:
             if error.translation_key == "changed_meanwhile":
                 return self.async_abort(reason=LinkAbort.STALE_DELIVERY_FLOW)
